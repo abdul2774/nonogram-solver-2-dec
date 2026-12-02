@@ -8,15 +8,31 @@
 // grid is nearly settled; deeper nodes propagate only, because a full probe
 // of a mostly-unknown grid costs more than the search it would save.
 //
+// The large (60-70) grids are planted random instances where line solving
+// leaves ~99% of cells unknown, so propagation and search stall there. For
+// those, belief propagation takes over: loopy BP over the grid's factor
+// graph (each row/column a factor over its cells, messages computed by a
+// soft forward-backward over the factor's valid placements) iterated with
+// damping, then decimation — fix the most certain cells, repeat — until a
+// small hard core is left. An exact depth-first search seeded with that
+// partial assignment completes it. Two decimation aggressiveness levels are
+// tried (100 then 50 cells fixed per round): the exact search completes a
+// freer partial assignment quickly, while over-fixing can freeze in a wrong
+// cell and make the search prove unsatisfiability instead.
+//
+// If propagation, search, and belief propagation all fail, coordinate
+// descent (re-placing whole lines against the other direction's costs) and
+// then simulated annealing (deterministic, fixed-seed) polish the best grid
+// reached so far.
+//
 // Speed: propagation is seeded — a trial re-solves only its own row and
 // column first, and deductions spread through dirty flags — and every line
 // solve reuses preallocated scratch tables, so no tables are allocated on
 // the hot path.
 //
 // Determinism: every limit is a fixed count of work (line solves / search
-// nodes), never a wall-clock decision, so two runs write byte-identical
-// answers. The clock is read once per puzzle only as an emergency net that
-// must never trigger in practice (see MAIN below).
+// nodes / BP iterations / cells fixed), never a wall-clock decision, so two
+// runs write byte-identical answers. The program never reads the wall clock.
 //
 // Time: one 60 s wall budget covers the whole set of ten puzzles. Each
 // puzzle gets a fixed work budget scaled by its size, so a hard puzzle can
@@ -75,7 +91,7 @@ class Solver {
   best: Int8Array; // grid with fewest unknowns seen so far
   bestUnknowns: number;
   // Diagnostics only (stderr, never the answer files).
-  dbg = { probeUnk: -1, cdCost: -1, cdInit: -1, cdSolved: false, saCost: -1, saSolved: false, saStepsUsed: 0 };
+  dbg = { probeUnk: -1, bpUnk: -1, bpSolved: false, cdCost: -1, cdInit: -1, cdSolved: false, saCost: -1, saSolved: false, saStepsUsed: 0 };
   // Scratch reused by every line solve (sized for the longest line).
   private sEmpty: Int32Array;
   private sFilled: Int32Array;
@@ -450,9 +466,24 @@ class Solver {
     return false;
   }
 
+  solveSeeded(grid: Int8Array): Int8Array | null {
+    // Depth-first search from a given partial assignment (e.g. the belief
+    // propagation decimation below). Uses this Solver's own work/node
+    // budgets; returns the solved grid or null when the budget runs out
+    // or the assignment has no completion.
+    this.dfs(grid, 0);
+    return this.solution;
+  }
+
   solve(): Int8Array {
     const grid = new Int8Array(this.p.w * this.p.h);
-    const st = this.probe(grid);
+    // On the large grids, full probing tries every unknown cell both ways
+    // and barely moves a ~99%-unknown grid, burning most of the work
+    // budget for nothing; plain line solving to a fixed point is all the
+    // exact phase can cheaply do there, and belief propagation takes over
+    // after it. Small grids still get the full probe (it solves them).
+    const big = this.p.w * this.p.h >= 3000;
+    const st = big ? this.propagate(grid) : this.probe(grid);
     if (st === 'solved') return grid;
     this.noteBest(grid);
     this.dbg.probeUnk = this.countUnknown(grid);
@@ -460,7 +491,28 @@ class Solver {
       this.dfs(grid, 0);
       if (this.solution) return this.solution;
     }
-    // Propagation and search stalled on a mostly-unknown grid: try
+    // Propagation and search stalled on a mostly-unknown grid: belief
+    // propagation + decimation, then an exact search seeded with the
+    // partial assignment it produces. Two decimation levels are tried:
+    // aggressive first (it fixes the most cells), then conservative (a
+    // freer assignment, which the search completes quickly and which
+    // avoids freezing in a wrong cell). Each attempt gets a fresh Solver
+    // with its own work/node budget.
+    if (!this.out) {
+      for (const fix of [100, 50]) {
+        const partial = bpPartial(this.p, fix);
+        if (!partial) continue;
+        this.dbg.bpUnk = this.countUnknown(partial);
+        const attempt = new Solver(this.p, 60_000, 10_000);
+        const sol = attempt.solveSeeded(partial);
+        if (sol) {
+          this.dbg.bpSolved = true;
+          return sol;
+        }
+        this.noteBest(attempt.best);
+      }
+    }
+    // Propagation, search, and belief propagation all failed: try
     // coordinate descent (re-placing whole lines against the other
     // direction's costs), then the annealing local search. Both start from
     // their own row-satisfying grids and are bounded by fixed counts, so
@@ -486,6 +538,204 @@ class Solver {
 }
 
 const CD_SWEEPS = Number(process.env.NONOGRAM_CD_SWEEPS ?? 200);
+
+// ---------------------------------------------------------------------------
+// Belief propagation + decimation (for the large grids where line solving
+// and probing barely move a mostly-unknown grid).
+//
+// Loopy belief propagation over the grid's factor graph: each row and column
+// is a factor over its cells. A factor's message to a cell is the log-odds
+// that the cell is filled, computed by a soft forward-backward over the
+// factor's valid block placements, weighted by exp(the other direction's
+// beliefs). The forward-backward runs in log space (log-sum-exp), so no
+// placement weight ever underflows or overflows. Messages iterate with
+// damping — the grid graph has many short cycles, so undamped updates run
+// away to saturation and point at a wrong, overconfident fixed point.
+// After a few iterations the most certain cells are fixed (decimation) and
+// the process repeats, until no cell is certain enough or a round cap is
+// reached. The result is a partial assignment; an exact search completes it.
+//
+// All limits are fixed counts, so the phase is deterministic and never reads
+// the wall clock. A contradiction (some line has no valid placement under
+// the fixed cells) returns null.
+// ---------------------------------------------------------------------------
+
+const BP_ITERS = 2;
+const BP_DAMP = 0.5;
+const BP_THRESHOLD = 3.0;
+const BP_MAX_ROUNDS = 60;
+const BP_HARD_BIAS = 30;
+
+interface BpScratch {
+  logA: Float64Array;
+  logB: Float64Array;
+  bPref: Float64Array;
+  marg: Float64Array;
+}
+
+// Soft forward-backward for one line factor, in log space.
+// `bias[i]` is the input log-odds that cell i is filled (from the other
+// direction). Returns the per-cell fill marginals, or null when no valid
+// placement of the blocks has finite weight (contradiction).
+function bpLineMessages(bias: Float64Array, clue: number[], sc: BpScratch): Float64Array | null {
+  const L = bias.length;
+  const k = clue.length;
+  const S = L + 1;
+  const NEG = -1e100;
+  const { logA, logB, bPref, marg } = sc;
+  for (let i = 0; i < L; i++) bPref[i + 1] = bPref[i] + bias[i];
+  const logaddexp = (a: number, b: number): number => {
+    if (a === NEG) return b;
+    if (b === NEG) return a;
+    const m = a > b ? a : b;
+    return m + Math.log(Math.exp(a - m) + Math.exp(b - m));
+  };
+  logA.fill(NEG, 0, (k + 1) * S);
+  logA[0] = 0;
+  for (let i = 1; i <= L; i++) logA[i] = logA[i - 1];
+  for (let j = 1; j <= k; j++) {
+    const len = clue[j - 1];
+    const base = j * S;
+    const prev = (j - 1) * S;
+    for (let i = 1; i <= L; i++) {
+      let v = logA[base + i - 1];
+      const s = i - len;
+      if (s >= 0) {
+        const pb = j === 1 ? logA[s] : s >= 1 ? logA[prev + s - 1] : NEG;
+        if (pb !== NEG) v = logaddexp(v, pb + (bPref[i] - bPref[s]));
+      }
+      logA[base + i] = v;
+    }
+  }
+  logB.fill(NEG, 0, (k + 1) * S);
+  for (let i = 0; i <= L; i++) logB[k * S + i] = 0;
+  for (let j = k - 1; j >= 0; j--) {
+    const len = clue[j];
+    const base = j * S;
+    const next = (j + 1) * S;
+    for (let i = L - 1; i >= 0; i--) {
+      let v = logB[base + i + 1];
+      const e = i + len;
+      if (e <= L) {
+        const nb = j === k - 1 ? logB[k * S + e] : e < L ? logB[next + e + 1] : NEG;
+        if (nb !== NEG) v = logaddexp(v, (bPref[e] - bPref[i]) + nb);
+      }
+      logB[base + i] = v;
+    }
+  }
+  if (logA[k * S + L] === NEG || !isFinite(logA[k * S + L])) return null;
+  for (let c = 0; c < L; c++) {
+    let le = NEG;
+    for (let j = 0; j <= k; j++) {
+      const a = logA[j * S + c];
+      const b = logB[j * S + c + 1];
+      if (a !== NEG && b !== NEG) le = logaddexp(le, a + b);
+    }
+    let lf = NEG;
+    for (let j = 0; j < k; j++) {
+      const len = clue[j];
+      for (let s = Math.max(0, c - len + 1); s <= c && s + len <= L; s++) {
+        const e = s + len;
+        const ab = j === 0 ? logA[s] : s >= 1 ? logA[j * S + s - 1] : NEG;
+        if (ab === NEG) continue;
+        const nb = j === k - 1 ? logB[k * S + e] : e < L ? logB[(j + 1) * S + e + 1] : NEG;
+        if (nb === NEG) continue;
+        lf = logaddexp(lf, ab + (bPref[e] - bPref[s]) + nb);
+      }
+    }
+    const tot = logaddexp(le, lf);
+    marg[c] = tot === NEG ? 0.5 : 1 / (1 + Math.exp(le - lf));
+  }
+  return marg;
+}
+
+// Belief propagation + decimation. Returns a partial assignment
+// (FILLED/EMPTY/UNKNOWN) or null on contradiction. `fixPerRound` controls
+// how aggressively cells are fixed per round.
+function bpPartial(p: Puzzle, fixPerRound: number): Int8Array | null {
+  const W = p.w;
+  const H = p.h;
+  const N = W * H;
+  const maxL = Math.max(W, H);
+  const maxK = Math.floor(maxL / 2) + 1;
+  const sc: BpScratch = {
+    logA: new Float64Array((maxK + 1) * (maxL + 1)),
+    logB: new Float64Array((maxK + 1) * (maxL + 1)),
+    bPref: new Float64Array(maxL + 1),
+    marg: new Float64Array(maxL),
+  };
+  const rMsg = new Float64Array(N);
+  const cMsg = new Float64Array(N);
+  const hard = new Int8Array(N); // -1 forced empty, 0 free, 1 forced filled
+  const biasBuf = new Float64Array(maxL);
+  const cert = new Float64Array(N);
+  const idx: number[] = [];
+
+  const runBP = (): boolean => {
+    for (let it = 0; it < BP_ITERS; it++) {
+      let maxDelta = 0;
+      for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) biasBuf[x] = hard[y * W + x] !== 0 ? hard[y * W + x] * BP_HARD_BIAS : cMsg[y * W + x];
+        const marg = bpLineMessages(biasBuf.subarray(0, W), p.rows[y], sc);
+        if (!marg) return false;
+        for (let x = 0; x < W; x++) {
+          const pr = Math.min(0.9999999999, Math.max(1e-10, marg[x]));
+          const m = Math.log(pr / (1 - pr));
+          const nw = m - (hard[y * W + x] !== 0 ? 0 : cMsg[y * W + x]);
+          const old = rMsg[y * W + x];
+          const upd = (1 - BP_DAMP) * old + BP_DAMP * nw;
+          rMsg[y * W + x] = upd;
+          const d = Math.abs(upd - old);
+          if (d > maxDelta) maxDelta = d;
+        }
+      }
+      for (let x = 0; x < W; x++) {
+        for (let y = 0; y < H; y++) biasBuf[y] = hard[y * W + x] !== 0 ? hard[y * W + x] * BP_HARD_BIAS : rMsg[y * W + x];
+        const marg = bpLineMessages(biasBuf.subarray(0, H), p.cols[x], sc);
+        if (!marg) return false;
+        for (let y = 0; y < H; y++) {
+          const pr = Math.min(0.9999999999, Math.max(1e-10, marg[y]));
+          const m = Math.log(pr / (1 - pr));
+          const nw = m - (hard[y * W + x] !== 0 ? 0 : rMsg[y * W + x]);
+          const old = cMsg[y * W + x];
+          const upd = (1 - BP_DAMP) * old + BP_DAMP * nw;
+          cMsg[y * W + x] = upd;
+          const d = Math.abs(upd - old);
+          if (d > maxDelta) maxDelta = d;
+        }
+      }
+      if (maxDelta < 0.01) break;
+    }
+    return true;
+  };
+
+  let totalFixed = 0;
+  for (let round = 0; round < BP_MAX_ROUNDS; round++) {
+    if (!runBP()) return null;
+    // Rank unfixed cells by |total belief|, ties by index (deterministic).
+    idx.length = 0;
+    for (let i = 0; i < N; i++) {
+      if (hard[i] === 0) {
+        cert[i] = Math.abs(rMsg[i] + cMsg[i]);
+        idx.push(i);
+      }
+    }
+    idx.sort((a, b) => (cert[b] - cert[a]) || (a - b));
+    let nFixed = 0;
+    for (let t = 0; t < Math.min(fixPerRound, idx.length); t++) {
+      const i = idx[t];
+      if (cert[i] <= BP_THRESHOLD) break;
+      hard[i] = rMsg[i] + cMsg[i] > 0 ? 1 : -1;
+      nFixed++;
+    }
+    totalFixed += nFixed;
+    if (nFixed === 0) break;
+    if (totalFixed >= N) break;
+  }
+  const out = new Int8Array(N);
+  for (let i = 0; i < N; i++) out[i] = hard[i] === 1 ? FILLED : hard[i] === -1 ? EMPTY : UNKNOWN;
+  return out;
+}
 
 // ---------------------------------------------------------------------------
 // Coordinate descent for puzzles where propagation and search stall.
@@ -987,22 +1237,16 @@ function gridText(grid: Int8Array, p: Puzzle): string {
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-// Emergency net only: if the wall ever passes 45 s (it must not — the fixed
-// work budgets keep a normal run far below it), stop starting new puzzles
-// and answer the rest empty so the run still exits inside the 60 s wall.
-const startedAt = Date.now();
+// Every limit in the solver is a fixed count of work, so a normal run stays
+// far inside the 60 s wall and no clock is ever read.
 for (const id of readdirSync(I).sort()) {
   const puzzle = parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
   mkdirSync(join(O, id), { recursive: true });
-  if (Date.now() - startedAt > 45_000) {
-    writeFileSync(join(O, id, 'solution.txt'), gridText(new Int8Array(puzzle.w * puzzle.h), puzzle));
-    continue;
-  }
   const { work, nodes } = budgetsFor(puzzle);
   const solver = new Solver(puzzle, work, nodes);
   const solvedGrid = solver.solve();
   if (process.env.NONOGRAM_DEBUG) {
-    console.error(`${id}: work=${solver.work} nodes=${solver.nodes} out=${solver.out} probeUnk=${solver.dbg.probeUnk} cdInit=${solver.dbg.cdInit} cdCost=${solver.dbg.cdCost} cdSolved=${solver.dbg.cdSolved} saCost=${solver.dbg.saCost} saSolved=${solver.dbg.saSolved} saSteps=${solver.dbg.saStepsUsed} answered=${solver.solution !== null || solver.dbg.cdSolved || solver.dbg.saSolved}`);
+    console.error(`${id}: work=${solver.work} nodes=${solver.nodes} out=${solver.out} probeUnk=${solver.dbg.probeUnk} bpUnk=${solver.dbg.bpUnk} bpSolved=${solver.dbg.bpSolved} cdInit=${solver.dbg.cdInit} cdCost=${solver.dbg.cdCost} cdSolved=${solver.dbg.cdSolved} saCost=${solver.dbg.saCost} saSolved=${solver.dbg.saSolved} saSteps=${solver.dbg.saStepsUsed} answered=${solver.solution !== null || solver.dbg.bpSolved || solver.dbg.cdSolved || solver.dbg.saSolved}`);
   }
   writeFileSync(join(O, id, 'solution.txt'), gridText(solvedGrid, puzzle));
 }
